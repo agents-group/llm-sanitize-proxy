@@ -1,141 +1,105 @@
-# go-llm-proxy
+# llm-sanitize-proxy
 
-A single-binary LLM proxy that connects coding assistants and AI agents to local and upstream models. Translates between API protocols, routes requests across backends, and adds tools that local backends lack — web search, image description, PDF text extraction, and OCR. Works with Claude Code, Codex, OpenCode, Qwen Code, OpenClaw, and any OpenAI/Anthropic-compatible client.
+轻量级 LLM 反向代理网关，核心能力是在请求发给上游大模型**之前**对敏感信息（手机号、身份证、邮箱、API Key 等）做字符串脱敏，并在响应返回**之后**尽力还原原文。支持 OpenAI 兼容协议与 SSE 流式透传。
 
-**[Landing page](https://go-llm-proxy.com)** · **[Config generator](https://go-llm-proxy.com/configure.html)** · **[Releases](https://github.com/yatesdr/go-llm-proxy/releases)**
+> 本项目基于 [yatesdr/go-llm-proxy](https://github.com/yatesdr/go-llm-proxy) 二次开发，剥离了协议翻译、文档处理、Web 搜索、Bedrock/Anthropic 适配、用量看板等重功能，只保留**透明转发 + SSE 流 + PII 脱敏**这一条链路，做一个真正轻量的网关。
 
-## Common use cases
+## 为什么需要它
 
-You need data security and self-host models or have upstream secure vendors (Azure, Bedrock, etc) that don't have all the expected tooling you're used to. You want to use glm-5.1 for planning and MiniMax-M2.5 for implementation and agent work, with Qwen3-VL-8B as your vision processor. You want to connect using Claude Code and Codex and have it 'just work'. You upload a PDF and it works, you upload an image and that works too. Call for a web search? The proxy intercepts natively and sends it through Tavily or Brave.
+把用户的手机号、身份证、密钥直接送给第三方大模型，存在合规与泄密风险。本网关在中间层做"进前脱敏、出后还原"：
 
-## What it does
-
-- **Protocol translation** — Claude Code speaks Anthropic Messages. Codex speaks OpenAI Responses. Your vLLM speaks Chat Completions. Anthropic-compatible providers speak Messages. AWS Bedrock speaks Converse with SigV4. The proxy translates between them automatically in either direction.
-- **Model multiplexing** — Aggregate local GPU servers, cloud APIs, and third-party providers behind one endpoint. Clients see one model list.
-- **API key management** — Issue proxy keys with per-key model restrictions. Backend credentials stay on the server.
-- **Vision pipeline** — Images sent to text-only models are described by a vision-capable model and replaced with text. Transparent to the client.
-- **Document processing** — Text extraction for native PDFs plus an official PaddleOCR `/layout-parsing` route for scanned and layout-heavy documents. The original PDF goes to the configured layout service; vision remains a fallback.
-- **Audio routing** — Dedicated, load-balanced Whisper transcription/translation and text-to-speech routes, including TTS voice discovery for compatible backends such as Kokoro-FastAPI.
-- **Web search** — When coding assistants request web search, the proxy executes it via Tavily or Brave Search (auto-detected from key prefix) and injects the results. No client-side MCP setup needed.
-- **MCP endpoint** — `/mcp/sse` exposes web search for OpenCode, Qwen Code, and any MCP-compatible agent.
-- **Qdrant proxy** — `/qdrant/*` proxies to a Qdrant vector database with separate app key auth and automatic multi-tenant isolation.
-- **Usage monitoring** — Per-request logging to SQLite. Web dashboard, CLI reports, per-user/model breakdowns.
-- **Config generator** — Built-in web UI creates ready-to-use configs for Claude Code, Codex, OpenCode, and Qwen Code. Also available [standalone](https://go-llm-proxy.com/configure.html).
-- **Context window detection** — Auto-queries backends at startup. Manual override per model.
-- **Hot reload** — Config reloads on file save or SIGHUP. Add models or rotate keys without restarting.
-- **Security** — Constant-time auth, IP rate limiting, SSRF protection, sanitized error responses, path allowlisting.
-
-## Quick start
-
-```bash
-./go-llm-proxy -config config.yaml
+```
+客户端 ──请求(含真值)──> [代理: 真值→假值] ──> 上游 LLM 只看到假值
+        │
+        └──<── [代理: 假值→真值 | 尽力还原] <── 上游响应(含假值)
 ```
 
-Or with Docker:
+- LLM 永远看不到真值
+- 真值不进上游日志
+- 模型拿到的是同格式的假数据，不影响理解语义
+
+## 特性
+
+- 纯 Go 单二进制，几十 MB 内存
+- OpenAI 兼容协议透明转发（`/v1/chat/completions`、`/v1/embeddings` 等）
+- SSE 流式透传 + 跨 chunk 边界的脱敏还原
+- 基于正则的强匹配规则，配置驱动，零外部依赖
+- 请求体全字段扫描（messages、tool_calls arguments 全覆盖）
+- API Key 认证 + 模型级白名单
+- 配置热加载（改 `config.yaml` 自动生效）
+
+## 快速开始
 
 ```bash
-mkdir -p config
-cp config.yaml.example config/config.yaml
-cp docker/.env.example docker/.env
-# edit docker/.env — set GO_LLM_ADMIN_PASSWORD
-docker compose -f docker/docker-compose.yml up -d
+go build -o llm-sanitize-proxy .
+cp config.yaml.example config.yaml   # 编辑 upstream 与 keys
+./llm-sanitize-proxy -config config.yaml
 ```
 
-Boots with a placeholder model/key so `docker compose ps` shows healthy
-immediately, and the admin console at `/admin` is already usable with the
-password from `.env` — no YAML editing required to log in and replace the
-placeholders through the UI. Full walkthrough (first login, enabling the
-usage dashboard, telemetry retention): [docs/docker.md](docs/docker.md).
+测试脱敏（假定上游是 new-api，且配置了 `gpt-5.6-luna` 模型）：
 
-## Minimum config
+```bash
+curl -X POST http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer sk-change-me" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gpt-5.6-luna",
+    "messages": [
+      {"role": "user", "content": "帮我记录一下 13800138000 这个号码"}
+    ]
+  }'
+```
+
+请求到达上游前，`13800138000` 已被替换为 `{phone_xxxx}`；响应里若出现该占位符，网关会还原成真值。
+
+## 配置
+
+见 `config.yaml.example`。核心三块：
 
 ```yaml
 listen: ":8080"
 
 models:
-  - name: my-model
+  - name: gpt-5.6-luna
     backends:
-      - url: http://192.168.1.10:8000/v1
+      - url: http://127.0.0.1:3000/v1
+        api_key: sk-upstream-key
 
 keys:
-  - key: sk-your-secret-key
+  - key: sk-change-me
     name: admin
+
+sanitize:
+  enabled: true
+  rules:
+    - name: phone
+      pattern: '1[3-9]\d{9}'
+    - name: idcard
+      pattern: '\d{17}[\dXx]'
+    - name: email
+      pattern: '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
 ```
 
-See [config.yaml.example](config.yaml.example) for a fully annotated starter config with all options.
+## 脱敏机制说明
 
-## Compatibility matrix
+| 环节 | 行为 |
+|------|------|
+| 请求进入 | 遍历请求体所有字符串，命中规则 → 替换为 `{name_随机hex}` 或配置的固定 `replace` |
+| 请求 → LLM | 上游只看到假值 |
+| 响应返回 | 非流式：全文还原；流式：逐 chunk 还原，带跨 chunk 尾缓冲 |
+| 还原失败 | 不报错，原样透传（尽力而为，不影响客户端） |
 
-What works with each coding assistant through the proxy.
+⚠️ **边界**：还原只对"原样重现的占位符"生效。若模型改写了占位符（如格式调整），还原会失败，这是符合预期的——要执行的真值应该走占位符注入而非让它流经 LLM。
 
-**Protocol**
+## 与上游项目的关系
 
-|  | Claude Code | Codex CLI | OpenCode | Qwen Code |
-|---|:---:|:---:|:---:|:---:|
-| Native API | Anthropic Messages | OpenAI Responses | Chat Completions | Chat Completions |
-| Translation | auto-translated | auto-translated | passthrough | passthrough |
+- **基于**：[yatesdr/go-llm-proxy](https://github.com/yatesdr/go-llm-proxy)（MIT License，Copyright (c) 2024-2026 Derek Yates）
+- **保留**：配置加载/热更新骨架、认证中间件、HTTP 客户端安全参数、OpenAI 透传与 SSE 处理思路
+- **剥离**：Anthropic/Bedrock 协议翻译、文档处理（PDF/OCR）、Web 搜索、MCP、Qdrant、用量看板、负载均衡、健康探测
+- **新增**：`internal/sanitize` PII 脱敏包、请求/响应双向重写、跨 chunk 还原
 
-**Core features**
+原项目 LICENSE 保留在本仓库 `LICENSE` 文件中。
 
-|  | Claude Code | Codex CLI | OpenCode | Qwen Code |
-|---|:---:|:---:|:---:|:---:|
-| Text + streaming | ✓ | ✓ | ✓ | ✓ |
-| Tool calling | ✓ | ✓ | ✓ | ✓ |
-| Multi-turn tool loops | ✓ | ✓ | ✓ | ✓ |
-| Reasoning display | ✓ | ✓ | — | — |
-| Extended thinking | ✓ | ✓ | — | — |
+## License
 
-**Proxy-side processing** ([details](docs/pipeline.md))
-
-|  | Claude Code | Codex CLI | OpenCode | Qwen Code |
-|---|:---:|:---:|:---:|:---:|
-| Web search (Tavily / Brave) | ✓ proxy | ✓ proxy | ✓ MCP | ✓ MCP |
-| Image description | ✓ vision | ✓ vision | ✓ vision | ✓ vision |
-| PDF text extraction | ✓ proxy | client-side | ✓ | ✓ |
-| Scanned PDF / layout | ✓ PaddleOCR | ✓ PaddleOCR | ✓ | ✓ |
-| Context compaction | — | ✓ | — | — |
-| Usage logging & reports | ✓ | ✓ | ✓ | ✓ |
-
-Each assistant speaks a different API protocol. The proxy detects this and translates automatically — no per-model configuration needed for the common case.
-
-## Chat helpers and documents
-
-Optional. Handles content that local backends don't support natively:
-
-```yaml
-processors:
-  vision: Qwen3-VL-8B        # vision model for image descriptions
-  web_search_key: tvly-...    # Tavily or Brave Search key (auto-detected from prefix)
-
-documents:
-  paddleocr:
-    backends:
-      - url: http://192.168.13.30:8002
-```
-
-Chat helpers are optional. The document service keeps PaddleOCR's native API
-contract and is configured independently from OpenAI/Anthropic chat models.
-
-### Recommended processor models
-
-| Processor | Model | Notes |
-|---|---|---|
-| Vision | [Qwen3-VL-8B](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct) | Best quality/speed balance for image description. Handles charts, screenshots, diagrams. |
-| Documents | [PaddleOCR-VL](https://www.paddleocr.ai/main/en/version3.x/pipeline_usage/PaddleOCR-VL.html) | Configure the full layout pipeline, not the element-level recognizer alone. |
-| Web search | [Tavily](https://tavily.com) or [Brave Search](https://brave.com/search/api/) | Tavily free: 1,000 req/month. Brave free: $5/month credit. Auto-detected from key prefix. |
-
-## Documentation
-
-| Topic | Link |
-|---|---|
-| Configuration reference | [docs/config-reference.md](docs/config-reference.md) |
-| Claude Code | [docs/claude-code.md](docs/claude-code.md) |
-| Codex CLI | [docs/codex.md](docs/codex.md) |
-| OpenCode | [docs/opencode.md](docs/opencode.md) |
-| Qwen Code | [docs/qwen-code.md](docs/qwen-code.md) |
-| Processing pipeline | [docs/pipeline.md](docs/pipeline.md) |
-| Docker deployment | [docs/docker.md](docs/docker.md) |
-| Production deployment | [docs/deployment.md](docs/deployment.md) |
-| Usage monitoring | [docs/usage.md](docs/usage.md) |
-| Qdrant proxy | [docs/qdrant.md](docs/qdrant.md) |
-| Security | [docs/security.md](docs/security.md) |
+MIT —— 原始版权声明见 `LICENSE`。

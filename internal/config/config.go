@@ -117,6 +117,26 @@ type Config struct {
 	UsageDashboard         bool              `yaml:"usage_dashboard"`          // enable the usage dashboard at /usage
 	UsageDashboardPassword string            `yaml:"usage_dashboard_password"` // password for the usage dashboard
 	AdminPassword          string            `yaml:"admin_password"`           // password for /admin (falls back to usage_dashboard_password)
+	Sanitize               SanitizeConfig    `yaml:"sanitize"`                // PII masking rules applied pre-LLM, restored post-LLM
+}
+
+// SanitizeConfig configures sensitive-information masking. Rules list the
+// patterns to mask from request bodies before they reach the LLM; the original
+// values are restored in streaming/non-streaming responses on a best-effort
+// basis.
+type SanitizeConfig struct {
+	// Enabled turns masking on. Default off.
+	Enabled bool `yaml:"enabled"`
+	// Rules is an ordered list of name+pattern+replace triples.
+	Rules []SanitizeRule `yaml:"rules"`
+}
+
+// SanitizeRule is one masking rule. Pattern is a Go regexp (RE2). Replace, when
+// empty, auto-generates a stand-in per matched value.
+type SanitizeRule struct {
+	Name    string `yaml:"name"`
+	Pattern string `yaml:"pattern"`
+	Replace string `yaml:"replace,omitempty"`
 }
 
 // EffectiveAdminPassword returns the password guarding /admin: admin_password
@@ -251,17 +271,6 @@ func (cs *ConfigStore) Load() error {
 	data, err := os.ReadFile(cs.path)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
-	}
-
-	data, migrated, err := migrateLegacyBackendConfig(data)
-	if err != nil {
-		return fmt.Errorf("migrating legacy backend config: %w", err)
-	}
-	if migrated {
-		if err := persistMigratedConfig(cs.path, data); err != nil {
-			return fmt.Errorf("saving migrated backend config: %w", err)
-		}
-		slog.Info("migrated config to model-owned backend lists", "backup", cs.path+legacyConfigBackupSuffix)
 	}
 
 	var cfg Config
